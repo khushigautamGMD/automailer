@@ -10,6 +10,11 @@ import { formatDate } from '@/lib/utils';
 import { Campaign, RecurrencePattern, ScheduleType } from '@/types';
 import { supabase } from '@/lib/supabase/client';
 import {
+  getCachedContactsForLists,
+  getCachedSmtpProfile,
+  mergeServerCampaignsToLocalStorage,
+} from '@/lib/client-cache';
+import {
   CalendarClock,
   Clock,
   Calendar,
@@ -104,8 +109,25 @@ export default function SchedulePage() {
         }
       }
 
-      // Trigger scheduler sweep with user context
-      const sweepRes = await fetch(`/api/cron/scheduled${query}`).catch(() => null);
+      const activeLocal = localList.filter((c) => c && (c.status === 'scheduled' || c.status === 'sending'));
+      // Trigger scheduler sweep with user context and cached payload for cold serverless fallback
+      const sweepRes = await (activeLocal.length > 0
+        ? fetch(`/api/cron/scheduled${query}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: userEmail,
+              campaigns: activeLocal,
+              contacts: getCachedContactsForLists(
+                activeLocal.map((c) => c.list_id || '').filter(Boolean),
+                userEmail
+              ),
+              smtp_profile: getCachedSmtpProfile(userEmail),
+            }),
+          })
+        : fetch(`/api/cron/scheduled${query}`)
+      ).catch(() => null);
+
       if (sweepRes && sweepRes.ok) {
         const sweepData = await sweepRes.json().catch(() => null);
         if (sweepData) {
@@ -113,12 +135,18 @@ export default function SchedulePage() {
             timestamp: sweepData.timestamp,
             expiredPausedCount: sweepData.expiredPausedCount || 0,
           });
+          if (Array.isArray(sweepData.campaigns) && sweepData.campaigns.length > 0) {
+            serverList = sweepData.campaigns;
+            mergeServerCampaignsToLocalStorage(serverList);
+          }
         }
       }
 
-      const res = await fetch(`/api/campaigns${query}`);
-      const data = await res.json();
-      serverList = data.campaigns || [];
+      if (serverList.length === 0) {
+        const res = await fetch(`/api/campaigns${query}`);
+        const data = await res.json();
+        serverList = data.campaigns || [];
+      }
 
       const map = new Map<string, Campaign>();
       for (const c of localList) {

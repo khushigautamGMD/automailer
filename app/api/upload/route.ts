@@ -39,6 +39,7 @@ export async function POST(req: Request) {
 
     // Create list and store allowed contacts
     let newList = null;
+    let createdContacts: any[] = [];
     if (allowedContacts.length > 0) {
       newList = localStore.addList(
         {
@@ -57,7 +58,7 @@ export async function POST(req: Request) {
         }
       }
 
-      const created = localStore.addContacts(
+      createdContacts = localStore.addContacts(
         newList.id,
         allowedContacts.map((item) => ({
           email: item.email,
@@ -77,7 +78,7 @@ export async function POST(req: Request) {
 
       if (userEmail && isSupabaseConfigured()) {
         try {
-          await saveContactsToDb(userEmail, newList.id, created);
+          await saveContactsToDb(userEmail, newList.id, createdContacts);
         } catch (e) {
           console.error('Failed to save contacts to DB in upload:', e);
         }
@@ -87,6 +88,7 @@ export async function POST(req: Request) {
     return NextResponse.json({
       summary: validationResult,
       createdList: newList,
+      contacts: createdContacts,
       importedCount: allowedContacts.length,
       warning: importCheck.allowed ? undefined : importCheck.reason,
     });

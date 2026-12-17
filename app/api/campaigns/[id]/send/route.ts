@@ -10,10 +10,11 @@ import {
 import { localStore } from '@/lib/storage';
 import { canSendMoreEmails } from '@/lib/plan-limits';
 import { isSupabaseConfigured } from '@/lib/supabase/client';
+import { Contact } from '@/types';
 
 export const maxDuration = 60;
 
-function scheduleLoopInBackground(loopPromises: Promise<void>[]) {
+async function waitAndScheduleInBackground(loopPromises: Promise<void>[]) {
   if (loopPromises.length === 0) return;
   try {
     after(async () => {
@@ -22,6 +23,10 @@ function scheduleLoopInBackground(loopPromises: Promise<void>[]) {
   } catch {
     // Outside Next.js request context
   }
+  await Promise.race([
+    Promise.allSettled(loopPromises),
+    new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+  ]);
 }
 
 async function syncCampaignToDb(userEmail?: string) {
@@ -38,7 +43,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   try {
     const { id } = await params;
     const body = await req.json();
-    const { action } = body;
+    const {
+      action,
+      campaign: fallbackCampaign,
+      contacts: fallbackContacts,
+      smtp_profile: fallbackSmtpProfile,
+    } = body;
 
     let campaign = localStore.getCampaign(id);
     if (!campaign && isSupabaseConfigured()) {
@@ -50,8 +60,60 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         }
       } catch {}
     }
+
+    // Hydrate from browser cache if serverless instance cold-started without DB
+    if (!campaign && fallbackCampaign && fallbackCampaign.id === id) {
+      campaign = localStore.upsertCampaign(fallbackCampaign, fallbackCampaign.user_email);
+    }
+
     if (!campaign) {
       return NextResponse.json({ error: 'Campaign not found' }, { status: 404 });
+    }
+
+    if (fallbackSmtpProfile && typeof fallbackSmtpProfile === 'object') {
+      const currentProf = localStore.getProfile(campaign.user_email);
+      const serverHasSmtp = Boolean(
+        (currentProf.smtp_user && currentProf.smtp_pass) ||
+          (currentProf.smtp_accounts && currentProf.smtp_accounts.length > 0)
+      );
+      if (!serverHasSmtp) {
+        localStore.updateProfile(
+          {
+            smtp_host: fallbackSmtpProfile.smtp_host,
+            smtp_port: fallbackSmtpProfile.smtp_port,
+            smtp_user: fallbackSmtpProfile.smtp_user,
+            smtp_pass: fallbackSmtpProfile.smtp_pass,
+            smtp_accounts: fallbackSmtpProfile.smtp_accounts,
+            sender_name: fallbackSmtpProfile.sender_name,
+            reply_to_email: fallbackSmtpProfile.reply_to_email,
+            resend_api_key: fallbackSmtpProfile.resend_api_key,
+          },
+          campaign.user_email
+        );
+      }
+    }
+
+    if (campaign.list_id && Array.isArray(fallbackContacts) && fallbackContacts.length > 0) {
+      const existingContacts = localStore.getContacts(campaign.user_email, campaign.list_id);
+      if (existingContacts.length === 0) {
+        const normalized: Contact[] = fallbackContacts
+          .filter((c: any) => c && c.email && String(c.email).includes('@'))
+          .map((c: any, idx: number) => ({
+            id: c.id || `cnt-${Date.now()}-${idx}`,
+            list_id: campaign!.list_id!,
+            email: String(c.email).trim(),
+            first_name: c.first_name || c.firstname || '',
+            last_name: c.last_name || c.lastname || '',
+            company: c.company || '',
+            phone: c.phone || '',
+            status: c.status || 'active',
+            custom_fields: c.custom_fields || {},
+            created_at: c.created_at || new Date().toISOString(),
+          }));
+        if (normalized.length > 0) {
+          localStore.upsertContacts(campaign.list_id, normalized, campaign.user_email);
+        }
+      }
     }
 
     const loopPromises: Promise<void>[] = [];
@@ -108,10 +170,14 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
 
       localStore.resetCampaignLogsForRerun(id);
       await startCampaignExecution(id, onLoop);
-      scheduleLoopInBackground(loopPromises);
+      await waitAndScheduleInBackground(loopPromises);
       await syncCampaignToDb(campaign.user_email);
 
-      return NextResponse.json({ message: 'Campaign sending started', campaign: localStore.getCampaign(id) });
+      return NextResponse.json({
+        message: 'Campaign sending started',
+        campaign: localStore.getCampaign(id),
+        logs: localStore.getLogs(id),
+      });
     } else if (action === 'cancel_schedule') {
       localStore.updateCampaign(id, {
         status: 'draft',
@@ -161,18 +227,26 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       return NextResponse.json({ message: 'Campaign paused', campaign: localStore.getCampaign(id) });
     } else if (action === 'resume') {
       await resumeCampaignExecution(id, onLoop);
-      scheduleLoopInBackground(loopPromises);
+      await waitAndScheduleInBackground(loopPromises);
       await syncCampaignToDb(campaign.user_email);
-      return NextResponse.json({ message: 'Campaign resumed', campaign: localStore.getCampaign(id) });
+      return NextResponse.json({
+        message: 'Campaign resumed',
+        campaign: localStore.getCampaign(id),
+        logs: localStore.getLogs(id),
+      });
     } else if (action === 'cancel') {
       cancelCampaignExecution(id);
       await syncCampaignToDb(campaign.user_email);
       return NextResponse.json({ message: 'Campaign cancelled', campaign: localStore.getCampaign(id) });
     } else if (action === 'retry') {
       await retryCampaignExecution(id, onLoop);
-      scheduleLoopInBackground(loopPromises);
+      await waitAndScheduleInBackground(loopPromises);
       await syncCampaignToDb(campaign.user_email);
-      return NextResponse.json({ message: 'Campaign retrying failed emails', campaign: localStore.getCampaign(id) });
+      return NextResponse.json({
+        message: 'Campaign retrying failed emails',
+        campaign: localStore.getCampaign(id),
+        logs: localStore.getLogs(id),
+      });
     }
 
     return NextResponse.json({ error: 'Invalid action specified' }, { status: 400 });

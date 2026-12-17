@@ -11,6 +11,7 @@ import { SpeedSelector } from '@/components/campaigns/SpeedSelector';
 import { Badge } from '@/components/ui/Badge';
 import { SpeedPreset, ContactList, EmailTemplate, CsvValidationResult, ScheduleType, RecurrencePattern } from '@/types';
 import { supabase } from '@/lib/supabase/client';
+import { getCachedContactsForLists, getCachedSmtpProfile } from '@/lib/client-cache';
 import { ArrowLeft, ArrowRight, Check, Send, Sparkles, FileSpreadsheet, Users, AlertCircle, Calendar, Clock, Repeat, ShieldCheck, RefreshCw } from 'lucide-react';
 
 export default function NewCampaignWizard() {
@@ -205,6 +206,33 @@ export default function NewCampaignWizard() {
               const str = JSON.stringify(updatedLists);
               if (userEmail) localStorage.setItem(`automailer_lists_${userEmail}`, str);
               localStorage.setItem('automailer_lists', str);
+
+              const uploadedContacts = Array.isArray(uploadData.contacts) && uploadData.contacts.length > 0
+                ? uploadData.contacts
+                : res.valid.map((v, idx) => ({
+                    id: `cnt-${Date.now()}-${idx}`,
+                    list_id: uploadData.createdList.id,
+                    email: v.email,
+                    first_name: v.firstname || '',
+                    last_name: v.lastname || '',
+                    company: v.company || '',
+                    phone: v.phone || '',
+                    status: 'active',
+                    created_at: new Date().toISOString(),
+                  }));
+              const existingContactsRaw =
+                (userEmail ? localStorage.getItem(`automailer_contacts_${userEmail}`) : null) ||
+                localStorage.getItem('automailer_contacts');
+              const existingContacts = existingContactsRaw ? JSON.parse(existingContactsRaw) : [];
+              const mergedContacts = [
+                ...uploadedContacts,
+                ...(Array.isArray(existingContacts) ? existingContacts : []).filter(
+                  (c: any) => c.list_id !== uploadData.createdList.id
+                ),
+              ];
+              const contactsStr = JSON.stringify(mergedContacts);
+              if (userEmail) localStorage.setItem(`automailer_contacts_${userEmail}`, contactsStr);
+              localStorage.setItem('automailer_contacts', contactsStr);
             } catch {}
           }
         }
@@ -231,11 +259,14 @@ export default function NewCampaignWizard() {
   };
 
   const handleSendTestEmail = async (recipient: string) => {
+    const userEmail = await resolveEmail();
     const res = await fetch('/api/test-email', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         to: recipient,
+        userEmail,
+        senderEmail: replyTo,
         subject,
         bodyHtml,
         senderName,
@@ -301,6 +332,23 @@ export default function NewCampaignWizard() {
 
       const isScheduled = deliveryMode === 'scheduled';
       const scheduledIso = isScheduled ? new Date(scheduledDateTime).toISOString() : undefined;
+      const cachedContacts = getCachedContactsForLists([targetListId], userEmail);
+      const fallbackContacts =
+        cachedContacts.length > 0
+          ? cachedContacts
+          : csvResult && csvResult.valid.length > 0
+          ? csvResult.valid.map((v, idx) => ({
+              id: `cnt-${Date.now()}-${idx}`,
+              list_id: targetListId,
+              email: v.email,
+              first_name: v.firstname || '',
+              last_name: v.lastname || '',
+              company: v.company || '',
+              phone: v.phone || '',
+              status: 'active',
+              created_at: new Date().toISOString(),
+            }))
+          : undefined;
 
       const createRes = await fetch('/api/campaigns', {
         method: 'POST',
@@ -323,6 +371,9 @@ export default function NewCampaignWizard() {
           recurrence_interval_hours: recurrenceIntervalHours,
           auto_retry_failed: autoRetryFailed,
           client_request_id: clientRequestIdRef.current,
+          send_immediately: !isScheduled,
+          contacts: fallbackContacts,
+          smtp_profile: getCachedSmtpProfile(userEmail),
         }),
       });
 
@@ -346,12 +397,31 @@ export default function NewCampaignWizard() {
         alert(`Campaign "${name}" has been successfully scheduled! Delivery is automated.`);
         router.push('/schedule');
       } else {
-        // Immediately launch sending queue process
-        await fetch(`/api/campaigns/${campaignId}/send`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'start' }),
-        });
+        // Fallback: if campaign is still draft (e.g. deduplicated), explicitly trigger /send and check response
+        if (createdCampaign.status === 'draft') {
+          const sendRes = await fetch(`/api/campaigns/${campaignId}/send`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'start',
+              campaign: createdCampaign,
+              contacts: fallbackContacts,
+              smtp_profile: getCachedSmtpProfile(userEmail),
+            }),
+          });
+          const sendData = await sendRes.json().catch(() => ({}));
+          if (!sendRes.ok) {
+            throw new Error(sendData.error || 'Failed to start campaign sending');
+          }
+          if (sendData.campaign && typeof window !== 'undefined') {
+            try {
+              const stored = localStorage.getItem('automailer_campaigns');
+              const existing = stored ? JSON.parse(stored) : [];
+              const updated = [sendData.campaign, ...existing.filter((c: any) => c.id !== campaignId)];
+              localStorage.setItem('automailer_campaigns', JSON.stringify(updated));
+            } catch {}
+          }
+        }
 
         router.push(`/campaigns/${campaignId}/progress`);
       }

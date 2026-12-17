@@ -1,9 +1,11 @@
-import { NextResponse } from 'next/server';
+import { NextResponse, after } from 'next/server';
 import { localStore } from '@/lib/storage';
 import { isSupabaseConfigured } from '@/lib/supabase/client';
-import { Campaign } from '@/types';
+import { startCampaignExecution } from '@/lib/queue/campaign-runner';
+import { Campaign, Contact } from '@/types';
 
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
@@ -46,7 +48,6 @@ export async function POST(req: Request) {
             for (const dbCamp of dbCampaigns) {
               localStore.upsertCampaign(dbCamp, user_email);
             }
-            // Only insert campaigns from client cache that do not already exist in DB/store
             const knownIds = new Set(localStore.getCampaigns(user_email).map((c) => c.id));
             for (const c of incomingCampaigns) {
               if (c && c.id && !knownIds.has(c.id)) {
@@ -87,12 +88,39 @@ export async function POST(req: Request) {
       recurrence_interval_hours,
       auto_retry_failed,
       client_request_id,
+      send_immediately,
+      contacts: fallbackContacts,
+      smtp_profile: fallbackSmtpProfile,
     } = body;
 
     const user_email = (rawUserEmail || '').trim().toLowerCase();
 
     if (!name || !subject || !sender_name || !reply_to || !body_html || !list_id) {
       return NextResponse.json({ error: 'Missing required campaign fields' }, { status: 400 });
+    }
+
+    // Hydrate SMTP profile into localStore on cold serverless instances if missing
+    if (fallbackSmtpProfile && typeof fallbackSmtpProfile === 'object') {
+      const currentProf = localStore.getProfile(user_email || undefined);
+      const serverHasSmtp = Boolean(
+        (currentProf.smtp_user && currentProf.smtp_pass) ||
+          (currentProf.smtp_accounts && currentProf.smtp_accounts.length > 0)
+      );
+      if (!serverHasSmtp) {
+        localStore.updateProfile(
+          {
+            smtp_host: fallbackSmtpProfile.smtp_host,
+            smtp_port: fallbackSmtpProfile.smtp_port,
+            smtp_user: fallbackSmtpProfile.smtp_user,
+            smtp_pass: fallbackSmtpProfile.smtp_pass,
+            smtp_accounts: fallbackSmtpProfile.smtp_accounts,
+            sender_name: fallbackSmtpProfile.sender_name,
+            reply_to_email: fallbackSmtpProfile.reply_to_email,
+            resend_api_key: fallbackSmtpProfile.resend_api_key,
+          },
+          user_email || undefined
+        );
+      }
     }
 
     // Deduplicate double-submissions / rapid duplicate creates
@@ -144,6 +172,28 @@ export async function POST(req: Request) {
       }
     }
 
+    // Hydrate contacts from client fallback if server/DB had none (e.g. cold Vercel lambda without DB)
+    if (contacts.length === 0 && Array.isArray(fallbackContacts) && fallbackContacts.length > 0) {
+      const normalized: Contact[] = fallbackContacts
+        .filter((c: any) => c && c.email && String(c.email).includes('@'))
+        .map((c: any, idx: number) => ({
+          id: c.id || `cnt-${Date.now()}-${idx}`,
+          list_id,
+          email: String(c.email).trim(),
+          first_name: c.first_name || c.firstname || '',
+          last_name: c.last_name || c.lastname || '',
+          company: c.company || '',
+          phone: c.phone || '',
+          status: c.status || 'active',
+          custom_fields: c.custom_fields || {},
+          created_at: c.created_at || new Date().toISOString(),
+        }));
+      if (normalized.length > 0) {
+        localStore.upsertContacts(list_id, normalized, user_email || undefined);
+        contacts = normalized;
+      }
+    }
+
     if (contacts.length === 0) {
       return NextResponse.json(
         {
@@ -187,6 +237,30 @@ export async function POST(req: Request) {
       } catch (err) {
         console.error('Failed to backup campaign to DB:', err);
       }
+    }
+
+    // For immediate sends, start execution right in this same lambda invocation
+    if (send_immediately && !isScheduled) {
+      const loopPromises: Promise<void>[] = [];
+      await startCampaignExecution(newCampaign.id, (p) => loopPromises.push(p));
+
+      if (loopPromises.length > 0) {
+        try {
+          after(async () => {
+            await Promise.allSettled(loopPromises);
+          });
+        } catch {}
+        // Wait up to 8 seconds so small test campaigns finish cleanly before returning
+        await Promise.race([
+          Promise.allSettled(loopPromises),
+          new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+        ]);
+      }
+
+      return NextResponse.json({
+        campaign: localStore.getCampaign(newCampaign.id) || newCampaign,
+        logs: localStore.getLogs(newCampaign.id),
+      });
     }
 
     return NextResponse.json({ campaign: newCampaign });

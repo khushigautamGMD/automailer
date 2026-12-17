@@ -1,14 +1,15 @@
 import { NextResponse, after } from 'next/server';
 import { sweepScheduledCampaigns } from '@/lib/queue/campaign-runner';
 import { localStore } from '@/lib/storage';
+import { Campaign, Contact } from '@/types';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
-export async function GET(req: Request) {
+async function handleScheduledSweep(req: Request, body?: any) {
   try {
     const { searchParams } = new URL(req.url);
-    const email = searchParams.get('email')?.trim().toLowerCase();
+    const email = (body?.email || searchParams.get('email') || '').trim().toLowerCase();
 
     if (email) {
       const { isSupabaseConfigured } = await import('@/lib/supabase/client');
@@ -25,23 +26,79 @@ export async function GET(req: Request) {
       }
     }
 
+    // Hydrate cold serverless instances with client-cached pending campaigns/contacts/SMTP if provided
+    if (body && typeof body === 'object') {
+      if (body.smtp_profile && typeof body.smtp_profile === 'object') {
+        const currentProf = localStore.getProfile(email || undefined);
+        const serverHasSmtp = Boolean(
+          (currentProf.smtp_user && currentProf.smtp_pass) ||
+            (currentProf.smtp_accounts && currentProf.smtp_accounts.length > 0)
+        );
+        if (!serverHasSmtp) {
+          localStore.updateProfile(
+            {
+              smtp_host: body.smtp_profile.smtp_host,
+              smtp_port: body.smtp_profile.smtp_port,
+              smtp_user: body.smtp_profile.smtp_user,
+              smtp_pass: body.smtp_profile.smtp_pass,
+              smtp_accounts: body.smtp_profile.smtp_accounts,
+              sender_name: body.smtp_profile.sender_name,
+              reply_to_email: body.smtp_profile.reply_to_email,
+              resend_api_key: body.smtp_profile.resend_api_key,
+            },
+            email || undefined
+          );
+        }
+      }
+
+      if (Array.isArray(body.contacts) && body.contacts.length > 0) {
+        const grouped = new Map<string, Contact[]>();
+        for (const c of body.contacts) {
+          if (!c || !c.email) continue;
+          const lid = c.list_id || 'default-list';
+          if (!grouped.has(lid)) grouped.set(lid, []);
+          grouped.get(lid)!.push(c);
+        }
+        for (const [lid, listContacts] of grouped.entries()) {
+          if (localStore.getContacts(email || undefined, lid).length === 0) {
+            localStore.upsertContacts(lid, listContacts, email || undefined);
+          }
+        }
+      }
+
+      if (Array.isArray(body.campaigns) && body.campaigns.length > 0) {
+        for (const c of body.campaigns as Campaign[]) {
+          if (c && c.id && (c.status === 'scheduled' || c.status === 'sending')) {
+            if (!localStore.getCampaign(c.id)) {
+              localStore.upsertCampaign(c, email || c.user_email);
+            }
+          }
+        }
+      }
+    }
+
     const loopPromises: Promise<void>[] = [];
     const sweepResult = await sweepScheduledCampaigns((p) => {
       loopPromises.push(p);
     });
 
-    // Keep serverless lambda alive for triggered sending loops after response is returned
     if (loopPromises.length > 0) {
       try {
         after(async () => {
           await Promise.allSettled(loopPromises);
         });
       } catch {
-        // Running outside Next.js request scope (e.g. unit test); promises continue in background
+        // Running outside Next.js request scope
       }
+      // Wait up to 8s so small scheduled batches complete synchronously on serverless
+      await Promise.race([
+        Promise.allSettled(loopPromises),
+        new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+      ]);
     }
 
     const scheduled = localStore.getAllScheduledCampaigns();
+    const updatedCampaigns = localStore.getCampaigns(email || undefined);
 
     return NextResponse.json({
       success: true,
@@ -54,6 +111,7 @@ export async function GET(req: Request) {
       staleSendingPausedCount: sweepResult.staleSendingPausedIds.length,
       staleSendingPausedIds: sweepResult.staleSendingPausedIds,
       totalScheduled: scheduled.length,
+      campaigns: updatedCampaigns,
       upcomingSchedules: scheduled.map((c) => ({
         id: c.id,
         name: c.name,
@@ -72,6 +130,14 @@ export async function GET(req: Request) {
   }
 }
 
+export async function GET(req: Request) {
+  return handleScheduledSweep(req);
+}
+
 export async function POST(req: Request) {
-  return GET(req);
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {}
+  return handleScheduledSweep(req, body);
 }

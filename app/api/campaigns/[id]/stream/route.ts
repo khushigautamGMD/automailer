@@ -17,7 +17,6 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   }
 
   // Auto-revive runner if campaign was recently marked sending but runner disconnected
-  // (Stale >2h sending campaigns are auto-paused by ensureCampaignRunnerActive)
   const loopPromises: Promise<void>[] = [];
   ensureCampaignRunnerActive(id, (p) => loopPromises.push(p));
   if (loopPromises.length > 0) {
@@ -38,17 +37,21 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         const campaign = localStore.getCampaign(id);
         const logs = localStore.getLogs(id);
 
-        if (campaign) {
-          const payload = JSON.stringify({
-            campaign,
-            logs: logs.slice(0, 50),
-            timestamp: new Date().toISOString(),
-          });
+        const payload = campaign
+          ? JSON.stringify({
+              campaign,
+              logs: logs.slice(0, 50),
+              timestamp: new Date().toISOString(),
+            })
+          : JSON.stringify({
+              notFound: true,
+              campaignId: id,
+              timestamp: new Date().toISOString(),
+            });
 
-          try {
-            controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
-          } catch {}
-        }
+        try {
+          controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+        } catch {}
       };
 
       sendEvent();

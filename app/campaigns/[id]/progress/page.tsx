@@ -10,6 +10,7 @@ import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Badge } from '@/components/ui/Badge';
 import { calculatePercentage, formatDate } from '@/lib/utils';
 import { Campaign, EmailLog } from '@/types';
+import { getCachedContactsForLists, getCachedSmtpProfile } from '@/lib/client-cache';
 import {
   Play,
   Pause,
@@ -29,6 +30,8 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
   const [campaign, setCampaign] = useState<Campaign | null>(null);
   const [logs, setLogs] = useState<EmailLog[]>([]);
   const [isActionLoading, setIsActionLoading] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [serverMissing, setServerMissing] = useState(false);
 
   useEffect(() => {
     // 0. Instant localStorage check so progress renders immediately with 0 ms blank screen
@@ -77,6 +80,11 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
     eventSource.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
+        if (data.notFound) {
+          setServerMissing(true);
+          return;
+        }
+        setServerMissing(false);
         if (data.campaign) {
           setCampaign(data.campaign);
           try {
@@ -104,16 +112,51 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
     };
   }, [campaignId]);
 
-  const handleAction = async (action: 'pause' | 'resume' | 'cancel' | 'retry' | 'send_now') => {
+  const handleAction = async (action: 'start' | 'pause' | 'resume' | 'cancel' | 'retry' | 'send_now') => {
     setIsActionLoading(true);
+    setActionError(null);
     try {
-      await fetch(`/api/campaigns/${campaignId}/send`, {
+      let userEmail = campaign?.user_email || '';
+      if (!userEmail) {
+        try {
+          const u = localStorage.getItem('automailer_user');
+          if (u) userEmail = JSON.parse(u).email || '';
+        } catch {}
+      }
+      const listIds = campaign?.list_id ? [campaign.list_id] : [];
+      const res = await fetch(`/api/campaigns/${campaignId}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({
+          action,
+          campaign,
+          contacts: getCachedContactsForLists(listIds, userEmail),
+          smtp_profile: getCachedSmtpProfile(userEmail),
+        }),
       });
-    } catch (err) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setActionError(data.error || `Action "${action}" failed`);
+        return;
+      }
+      if (data.campaign) {
+        setCampaign(data.campaign);
+        setServerMissing(false);
+        try {
+          const stored = localStorage.getItem('automailer_campaigns');
+          const list: Campaign[] = stored ? JSON.parse(stored) : [];
+          const idx = list.findIndex((c) => c.id === data.campaign.id);
+          if (idx !== -1) list[idx] = { ...list[idx], ...data.campaign };
+          else list.unshift(data.campaign);
+          localStorage.setItem('automailer_campaigns', JSON.stringify(list));
+        } catch {}
+      }
+      if (Array.isArray(data.logs)) {
+        setLogs(data.logs);
+      }
+    } catch (err: any) {
       console.error('Action failed:', err);
+      setActionError(err?.message || 'Action failed');
     } finally {
       setIsActionLoading(false);
     }
@@ -160,6 +203,7 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
                     </Badge>
                   )}
                   {campaign.status === 'paused' && <Badge variant="amber">Paused</Badge>}
+                  {campaign.status === 'draft' && <Badge variant="zinc">Draft</Badge>}
                   {campaign.status === 'completed' && <Badge variant="green">Completed</Badge>}
                   {campaign.status === 'cancelled' && <Badge variant="rose">Cancelled</Badge>}
                 </div>
@@ -170,13 +214,13 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
 
               {/* Action Buttons: Pause / Resume / Cancel / Send Now */}
               <div className="flex flex-wrap items-center gap-2">
-                {campaign.status === 'scheduled' && (
+                {(campaign.status === 'scheduled' || campaign.status === 'draft') && (
                   <button
-                    onClick={() => handleAction('send_now')}
+                    onClick={() => handleAction(campaign.status === 'draft' ? 'start' : 'send_now')}
                     disabled={isActionLoading}
                     className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 px-3.5 py-2 text-xs font-bold text-white shadow-md hover:scale-[1.02] transition-transform cursor-pointer"
                   >
-                    <Send className="h-4 w-4" /> Send Now
+                    <Send className="h-4 w-4" /> {isActionLoading ? 'Starting...' : 'Send Now'}
                   </button>
                 )}
 
@@ -257,6 +301,30 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
           </GlassCard>
 
           {/* Scheduled Campaign Info Banner */}
+          {(actionError || (serverMissing && campaign.status === 'draft')) && (
+            <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="h-5 w-5 text-rose-500 shrink-0 mt-0.5" />
+                <div>
+                  <h4 className="text-sm font-bold text-rose-600 dark:text-rose-400">
+                    {actionError ? 'Campaign Dispatch Error' : 'Campaign Not Yet Started on Server'}
+                  </h4>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-300 mt-1">
+                    {actionError ||
+                      'This campaign is still in Draft status on this serverless instance (check your SMTP settings and Supabase configuration). Click "Send Now" to launch with your saved settings.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => handleAction('start')}
+                disabled={isActionLoading}
+                className="shrink-0 flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+              >
+                <Send className="h-3.5 w-3.5" /> {isActionLoading ? 'Starting...' : 'Send Now'}
+              </button>
+            </div>
+          )}
+
           {campaign.status === 'scheduled' && (
             <div className="rounded-2xl border border-blue-500/30 bg-blue-500/10 p-4 space-y-2">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">

@@ -2,6 +2,12 @@
 
 import { useEffect, useRef } from 'react';
 import { supabase } from '@/lib/supabase/client';
+import { Campaign } from '@/types';
+import {
+  getCachedContactsForLists,
+  getCachedSmtpProfile,
+  mergeServerCampaignsToLocalStorage,
+} from '@/lib/client-cache';
 
 /**
  * Global client heartbeat monitor that ticks the scheduled campaigns processor
@@ -41,12 +47,44 @@ export function SchedulerHeartbeat() {
       try {
         const userEmail = await resolveUserEmail();
         const query = userEmail ? `?email=${encodeURIComponent(userEmail)}` : '';
+
+        let activeCached: Campaign[] = [];
+        try {
+          const raw = localStorage.getItem('automailer_campaigns');
+          if (raw) {
+            const parsed: Campaign[] = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              activeCached = parsed.filter((c) => c && (c.status === 'scheduled' || c.status === 'sending'));
+            }
+          }
+        } catch {}
+
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 15000);
         try {
-          const res = await fetch(`/api/cron/scheduled${query}`, { signal: controller.signal });
+          const res =
+            activeCached.length > 0
+              ? await fetch(`/api/cron/scheduled${query}`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  signal: controller.signal,
+                  body: JSON.stringify({
+                    email: userEmail,
+                    campaigns: activeCached,
+                    contacts: getCachedContactsForLists(
+                      activeCached.map((c) => c.list_id || '').filter(Boolean),
+                      userEmail
+                    ),
+                    smtp_profile: getCachedSmtpProfile(userEmail),
+                  }),
+                })
+              : await fetch(`/api/cron/scheduled${query}`, { signal: controller.signal });
+
           if (res.ok) {
             const data = await res.json();
+            if (Array.isArray(data?.campaigns) && data.campaigns.length > 0) {
+              mergeServerCampaignsToLocalStorage(data.campaigns);
+            }
             if (
               data &&
               (data.triggeredCount > 0 ||
@@ -65,13 +103,9 @@ export function SchedulerHeartbeat() {
       }
     };
 
-    // Initial sweep on mount
     sweep();
-
-    // Periodic sweep every 15 seconds
     const interval = setInterval(sweep, 15000);
 
-    // Also sweep immediately when tab returns to foreground
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         sweep();

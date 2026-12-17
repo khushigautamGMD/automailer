@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { sendIndividualEmail } from '@/lib/email/dispatcher';
 import { localStore } from '@/lib/storage';
+import { isSupabaseConfigured } from '@/lib/supabase/client';
 
 export async function POST(req: Request) {
   try {
@@ -26,7 +27,16 @@ export async function POST(req: Request) {
     }
 
     const emailKey = (userEmail || senderEmail || smtpUser || '').trim().toLowerCase();
-    const profile = localStore.getProfile(emailKey);
+    let profile = localStore.getProfile(emailKey);
+    if ((!profile.smtp_user || !profile.smtp_pass) && emailKey && isSupabaseConfigured()) {
+      try {
+        const { getProfileByEmail } = await import('@/lib/supabase/db');
+        const dbProfile = await getProfileByEmail(emailKey);
+        if (dbProfile) {
+          profile = localStore.updateProfile(dbProfile, emailKey);
+        }
+      } catch {}
+    }
 
     const activeUser = smtpUser || profile.smtp_user;
     const activePass = smtpPass || profile.smtp_pass;

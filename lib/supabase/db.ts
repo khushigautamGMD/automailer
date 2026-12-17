@@ -460,7 +460,11 @@ export async function saveContactsToDb(userEmail: string, listId: string, newCon
 
     for (let i = 0; i < dbRows.length; i += 200) {
       const chunk = dbRows.slice(i, i + 200);
-      await supabase.from('contacts').upsert(chunk);
+      const { error: upsertErr } = await supabase.from('contacts').upsert(chunk);
+      if (upsertErr) {
+        console.error('DB saveContactsToDb contacts upsert error:', upsertErr.message);
+        break;
+      }
     }
 
     // Update list count in contact_lists

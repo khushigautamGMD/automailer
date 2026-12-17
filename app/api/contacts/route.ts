@@ -43,18 +43,23 @@ export async function GET(req: Request) {
         );
 
         if (dbLists.length > 0) {
-          lists = dbLists;
           for (const l of dbLists) {
             localStore.upsertList(l, userEmail);
           }
+          lists = localStore.getLists(userEmail);
         }
         if (dbContacts.length > 0) {
-          contacts = dbContacts;
-          if (!listId || listId === 'all') {
-            localStore.syncUserContacts(userEmail, lists, dbContacts);
-          } else {
-            localStore.upsertContacts(listId, dbContacts, userEmail);
+          const grouped = new Map<string, Contact[]>();
+          for (const c of dbContacts) {
+            const lid = c.list_id || listId || 'default-list';
+            if (!grouped.has(lid)) grouped.set(lid, []);
+            grouped.get(lid)!.push(c);
           }
+          for (const [lid, groupContacts] of grouped.entries()) {
+            localStore.upsertContacts(lid, groupContacts, userEmail);
+          }
+          lists = localStore.getLists(userEmail);
+          contacts = localStore.getContacts(userEmail, listId);
         }
       } catch (e) {
         console.error('Failed to sync contacts from DB:', e);
@@ -157,16 +162,29 @@ export async function POST(req: Request) {
       }
 
       let targetListId = listId;
+      const existingLists = localStore.getLists(userEmail);
       if (!targetListId || targetListId === 'all') {
-        const lists = localStore.getLists(userEmail);
-        if (lists.length === 0) {
-          const defaultList = localStore.addList({ name: 'Default Contact List' }, userEmail);
+        if (existingLists.length === 0) {
+          const defaultList = localStore.addList({ name: listName || 'Default Contact List' }, userEmail);
           if (userEmail && isSupabaseConfigured()) {
             await saveListToDb(userEmail, defaultList);
           }
           targetListId = defaultList.id;
         } else {
-          targetListId = lists[0].id;
+          targetListId = existingLists[0].id;
+        }
+      } else if (!existingLists.some((l) => l.id === targetListId)) {
+        const restoredList = localStore.upsertList(
+          {
+            id: targetListId,
+            name: listName || 'Saved Contact List',
+            total_contacts: 0,
+            created_at: new Date().toISOString(),
+          },
+          userEmail
+        );
+        if (userEmail && isSupabaseConfigured()) {
+          await saveListToDb(userEmail, restoredList);
         }
       }
 
@@ -193,7 +211,12 @@ export async function POST(req: Request) {
         }
       }
 
-      return NextResponse.json({ contact: created[0], lists: localStore.getLists(userEmail) });
+      const updatedLists = localStore.getLists(userEmail);
+      return NextResponse.json({
+        contact: created[0],
+        list: updatedLists.find((l) => l.id === targetListId),
+        lists: updatedLists,
+      });
     }
 
     if (action === 'add_bulk') {
@@ -213,16 +236,29 @@ export async function POST(req: Request) {
       }
 
       let targetListId = listId;
+      const existingLists = localStore.getLists(userEmail);
       if (!targetListId || targetListId === 'all') {
-        const lists = localStore.getLists(userEmail);
-        if (lists.length === 0) {
+        if (existingLists.length === 0) {
           const defaultList = localStore.addList({ name: listName || 'Imported Contact List' }, userEmail);
           if (userEmail && isSupabaseConfigured()) {
             await saveListToDb(userEmail, defaultList);
           }
           targetListId = defaultList.id;
         } else {
-          targetListId = lists[0].id;
+          targetListId = existingLists[0].id;
+        }
+      } else if (!existingLists.some((l) => l.id === targetListId)) {
+        const restoredList = localStore.upsertList(
+          {
+            id: targetListId,
+            name: listName || 'Imported Contact List',
+            total_contacts: 0,
+            created_at: new Date().toISOString(),
+          },
+          userEmail
+        );
+        if (userEmail && isSupabaseConfigured()) {
+          await saveListToDb(userEmail, restoredList);
         }
       }
 
@@ -247,9 +283,12 @@ export async function POST(req: Request) {
         }
       }
 
+      const updatedLists = localStore.getLists(userEmail);
       return NextResponse.json({
         createdCount: created.length,
-        lists: localStore.getLists(userEmail),
+        contacts: created,
+        list: updatedLists.find((l) => l.id === targetListId),
+        lists: updatedLists,
         warning: importCheck.allowed ? undefined : importCheck.reason,
       });
     }

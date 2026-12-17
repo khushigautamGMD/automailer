@@ -11,7 +11,14 @@ import { SpeedSelector } from '@/components/campaigns/SpeedSelector';
 import { Badge } from '@/components/ui/Badge';
 import { SpeedPreset, ContactList, EmailTemplate, CsvValidationResult, ScheduleType, RecurrencePattern } from '@/types';
 import { supabase } from '@/lib/supabase/client';
-import { getCachedContactsForLists, getCachedSmtpProfile } from '@/lib/client-cache';
+import {
+  getCachedContactsForLists,
+  getCachedListsAndContacts,
+  getCachedSmtpProfile,
+  mergeListsAndContacts,
+  saveListsAndContactsToCache,
+  upsertListAndContactsToCache,
+} from '@/lib/client-cache';
 import { ArrowLeft, ArrowRight, Check, Send, Sparkles, FileSpreadsheet, Users, AlertCircle, Calendar, Clock, Repeat, ShieldCheck, RefreshCw } from 'lucide-react';
 
 export default function NewCampaignWizard() {
@@ -92,22 +99,15 @@ export default function NewCampaignWizard() {
     const userEmail = await resolveEmail();
 
     // Immediately hydrate cached lists so user sees saved lists without delay
-    let cachedLists: ContactList[] = [];
-    if (typeof window !== 'undefined') {
-      try {
-        const raw =
-          (userEmail ? localStorage.getItem(`automailer_lists_${userEmail}`) : null) ||
-          localStorage.getItem('automailer_lists');
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            cachedLists = parsed;
-            setLists(parsed);
-            setSelectedListId((prev) => prev || parsed[0].id);
-            setListCount((prev) => prev || parsed[0].total_contacts || 0);
-          }
-        }
-      } catch {}
+    const { lists: cachedLists, contacts: cachedContacts } = getCachedListsAndContacts(userEmail);
+    if (cachedLists.length > 0) {
+      setLists(cachedLists);
+      setSelectedListId((prev) => prev || cachedLists[0].id);
+      setListCount((prev) => {
+        if (prev > 0) return prev;
+        const firstId = cachedLists[0].id;
+        return cachedLists[0].total_contacts || cachedContacts.filter((c) => c.list_id === firstId).length || 0;
+      });
     }
 
     const controller = new AbortController();
@@ -117,19 +117,35 @@ export default function NewCampaignWizard() {
       const res = await fetch(contactsUrl, { signal: controller.signal });
       if (res.ok) {
         const data = await res.json();
-        const savedLists: ContactList[] = data.lists || [];
-        if (savedLists.length > 0) {
-          setLists(savedLists);
-          setSelectedListId((prev) => prev || savedLists[0].id);
-          setListCount((prev) => prev || savedLists[0].total_contacts || 0);
-          if (typeof window !== 'undefined') {
-            try {
-              const str = JSON.stringify(savedLists);
-              if (userEmail) localStorage.setItem(`automailer_lists_${userEmail}`, str);
-              localStorage.setItem('automailer_lists', str);
-            } catch {}
+        const serverLists: ContactList[] = data.lists || [];
+        const serverContacts = data.contacts || [];
+        const merged = mergeListsAndContacts(serverLists, cachedLists, serverContacts, cachedContacts);
+
+        if (merged.lists.length > 0 || merged.contacts.length > 0) {
+          setLists(merged.lists);
+          setSelectedListId((prev) => prev || merged.lists[0]?.id || '');
+          setListCount((prev) => {
+            if (prev > 0) return prev;
+            const first = merged.lists[0];
+            if (!first) return 0;
+            return first.total_contacts || merged.contacts.filter((c) => c.list_id === first.id).length || 0;
+          });
+          saveListsAndContactsToCache(userEmail, merged.lists, merged.contacts);
+
+          // If server was cold/empty for any cached items, sync cache up
+          if (merged.lists.length > serverLists.length || merged.contacts.length > serverContacts.length) {
+            fetch('/api/contacts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'sync_cache',
+                userEmail,
+                lists: merged.lists,
+                contacts: merged.contacts,
+              }),
+            }).catch(() => {});
           }
-        } else if (cachedLists.length === 0) {
+        } else {
           setLists([]);
         }
       }
@@ -195,46 +211,34 @@ export default function NewCampaignWizard() {
             return fd;
           })(),
         });
-        const uploadData = await uploadRes.json();
+        const uploadData = await uploadRes.json().catch(() => ({}));
+        if (!uploadRes.ok) {
+          setStep2Error(uploadData.error || 'Failed to save uploaded CSV contacts.');
+          return;
+        }
         if (uploadData.createdList) {
-          const updatedLists = [uploadData.createdList, ...lists.filter((l) => l.id !== uploadData.createdList.id)];
-          setLists(updatedLists);
+          const uploadedContacts =
+            Array.isArray(uploadData.contacts) && uploadData.contacts.length > 0
+              ? uploadData.contacts
+              : res.valid.map((v, idx) => ({
+                  id: `cnt-${Date.now()}-${idx}`,
+                  list_id: uploadData.createdList.id,
+                  email: v.email,
+                  first_name: v.firstname || '',
+                  last_name: v.lastname || '',
+                  company: v.company || '',
+                  phone: v.phone || '',
+                  status: 'active',
+                  created_at: new Date().toISOString(),
+                }));
+          const updated = upsertListAndContactsToCache(
+            userEmail || undefined,
+            uploadData.createdList,
+            uploadedContacts
+          );
+          setLists(updated.lists);
           setSelectedListId(uploadData.createdList.id);
-          setListCount(res.valid.length);
-          if (typeof window !== 'undefined') {
-            try {
-              const str = JSON.stringify(updatedLists);
-              if (userEmail) localStorage.setItem(`automailer_lists_${userEmail}`, str);
-              localStorage.setItem('automailer_lists', str);
-
-              const uploadedContacts = Array.isArray(uploadData.contacts) && uploadData.contacts.length > 0
-                ? uploadData.contacts
-                : res.valid.map((v, idx) => ({
-                    id: `cnt-${Date.now()}-${idx}`,
-                    list_id: uploadData.createdList.id,
-                    email: v.email,
-                    first_name: v.firstname || '',
-                    last_name: v.lastname || '',
-                    company: v.company || '',
-                    phone: v.phone || '',
-                    status: 'active',
-                    created_at: new Date().toISOString(),
-                  }));
-              const existingContactsRaw =
-                (userEmail ? localStorage.getItem(`automailer_contacts_${userEmail}`) : null) ||
-                localStorage.getItem('automailer_contacts');
-              const existingContacts = existingContactsRaw ? JSON.parse(existingContactsRaw) : [];
-              const mergedContacts = [
-                ...uploadedContacts,
-                ...(Array.isArray(existingContacts) ? existingContacts : []).filter(
-                  (c: any) => c.list_id !== uploadData.createdList.id
-                ),
-              ];
-              const contactsStr = JSON.stringify(mergedContacts);
-              if (userEmail) localStorage.setItem(`automailer_contacts_${userEmail}`, contactsStr);
-              localStorage.setItem('automailer_contacts', contactsStr);
-            } catch {}
-          }
+          setListCount(uploadedContacts.length);
         }
       } catch (err) {
         console.error('Auto upload list error:', err);

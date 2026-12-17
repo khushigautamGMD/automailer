@@ -10,7 +10,14 @@ import { Badge } from '@/components/ui/Badge';
 import { formatDate } from '@/lib/utils';
 import { ContactList, Contact, CsvValidationResult } from '@/types';
 import { supabase } from '@/lib/supabase/client';
-import { Users, Upload, Search, Plus, UserPlus, FileSpreadsheet, X, Trash2, AlertCircle } from 'lucide-react';
+import {
+  getCachedListsAndContacts,
+  mergeListsAndContacts,
+  removeListFromCache,
+  saveListsAndContactsToCache,
+  upsertListAndContactsToCache,
+} from '@/lib/client-cache';
+import { Users, Upload, Search, Plus, UserPlus, FileSpreadsheet, X, Trash2, AlertCircle, CheckCircle2 } from 'lucide-react';
 
 export default function ContactsPage() {
   const [lists, setLists] = useState<ContactList[]>([]);
@@ -21,6 +28,8 @@ export default function ContactsPage() {
   const [showSingleMailModal, setShowSingleMailModal] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [isSavingSingle, setIsSavingSingle] = useState<boolean>(false);
   const [currentUserEmail, setCurrentUserEmail] = useState<string | null>(null);
   const fetchCounterRef = React.useRef<number>(0);
 
@@ -31,47 +40,15 @@ export default function ContactsPage() {
   const [singleCompany, setSingleCompany] = useState('');
   const [singlePhone, setSinglePhone] = useState('');
 
-  const updateLocalStorageCache = (userEmail: string | null, newLists: ContactList[], newContacts: Contact[]) => {
-    if (typeof window === 'undefined') return;
-    try {
-      const listsStr = JSON.stringify(newLists);
-      const contactsStr = JSON.stringify(newContacts);
-      if (userEmail) {
-        localStorage.setItem(`automailer_lists_${userEmail}`, listsStr);
-        localStorage.setItem(`automailer_contacts_${userEmail}`, contactsStr);
-      }
-      localStorage.setItem('automailer_lists', listsStr);
-      localStorage.setItem('automailer_contacts', contactsStr);
-    } catch (e) {}
-  };
-
   const fetchContactsData = async (userEmailOverride?: string | null) => {
     const reqId = ++fetchCounterRef.current;
     const emailToUse = (userEmailOverride !== undefined ? userEmailOverride : currentUserEmail)?.trim().toLowerCase() || '';
     setLoadError(null);
 
     // 1. Immediately read from localStorage cache for instant display
-    let cachedLists: ContactList[] = [];
-    let cachedContacts: Contact[] = [];
-    if (typeof window !== 'undefined') {
-      try {
-        const specificListsRaw = emailToUse ? localStorage.getItem(`automailer_lists_${emailToUse}`) : null;
-        const globalListsRaw = localStorage.getItem('automailer_lists');
-        const listsRaw = specificListsRaw || globalListsRaw;
-        if (listsRaw) {
-          cachedLists = JSON.parse(listsRaw);
-          if (Array.isArray(cachedLists) && cachedLists.length > 0) setLists(cachedLists);
-        }
-
-        const specificContactsRaw = emailToUse ? localStorage.getItem(`automailer_contacts_${emailToUse}`) : null;
-        const globalContactsRaw = localStorage.getItem('automailer_contacts');
-        const contactsRaw = specificContactsRaw || globalContactsRaw;
-        if (contactsRaw) {
-          cachedContacts = JSON.parse(contactsRaw);
-          if (Array.isArray(cachedContacts) && cachedContacts.length > 0) setContacts(cachedContacts);
-        }
-      } catch (e) {}
-    }
+    const { lists: cachedLists, contacts: cachedContacts } = getCachedListsAndContacts(emailToUse);
+    if (cachedLists.length > 0) setLists(cachedLists);
+    if (cachedContacts.length > 0) setContacts(cachedContacts);
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 12000);
@@ -86,23 +63,26 @@ export default function ContactsPage() {
       if (res.ok) {
         const serverLists: ContactList[] = data.lists || [];
         const serverContacts: Contact[] = data.contacts || [];
+        const merged = mergeListsAndContacts(serverLists, cachedLists, serverContacts, cachedContacts);
 
-        if (serverLists.length > 0 || serverContacts.length > 0) {
-          setLists(serverLists);
-          setContacts(serverContacts);
-          updateLocalStorageCache(emailToUse, serverLists, serverContacts);
-        } else if (cachedLists.length > 0 || cachedContacts.length > 0) {
-          // If server was cold/empty but client had cached lists/contacts, auto-sync cache to server
-          fetch('/api/contacts', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              action: 'sync_cache',
-              userEmail: emailToUse,
-              lists: cachedLists,
-              contacts: cachedContacts,
-            }),
-          }).catch(() => {});
+        if (merged.lists.length > 0 || merged.contacts.length > 0) {
+          setLists(merged.lists);
+          setContacts(merged.contacts);
+          saveListsAndContactsToCache(emailToUse, merged.lists, merged.contacts);
+
+          // If server was missing any cached lists or contacts (e.g. cold serverless lambda), sync them up
+          if (merged.lists.length > serverLists.length || merged.contacts.length > serverContacts.length) {
+            fetch('/api/contacts', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'sync_cache',
+                userEmail: emailToUse,
+                lists: merged.lists,
+                contacts: merged.contacts,
+              }),
+            }).catch(() => {});
+          }
         }
       } else {
         setLoadError(data.error || 'Failed to load contacts from server.');
@@ -167,6 +147,7 @@ export default function ContactsPage() {
 
   const handleValidationComplete = async (res: CsvValidationResult, listName: string) => {
     if (res.valid.length === 0) return;
+    setSaveFeedback(null);
 
     try {
       const uploadRes = await fetch('/api/upload', {
@@ -189,21 +170,68 @@ export default function ContactsPage() {
         })(),
       });
 
-      if (uploadRes.ok) {
-        await fetchContactsData();
-        setShowImporter(false);
+      const uploadData = await uploadRes.json().catch(() => ({}));
+      if (!uploadRes.ok) {
+        setSaveFeedback({
+          message: uploadData.error || 'Failed to save imported contacts.',
+          type: 'error',
+        });
+        return;
       }
-    } catch (err) {
+
+      if (uploadData.createdList) {
+        const uploadedContacts: Contact[] =
+          Array.isArray(uploadData.contacts) && uploadData.contacts.length > 0
+            ? uploadData.contacts
+            : res.valid.map((v, idx) => ({
+                id: `cnt-${Date.now()}-${idx}`,
+                list_id: uploadData.createdList.id,
+                email: v.email,
+                first_name: v.firstname || '',
+                last_name: v.lastname || '',
+                company: v.company || '',
+                phone: v.phone || '',
+                status: 'active',
+                created_at: new Date().toISOString(),
+              }));
+
+        const updated = upsertListAndContactsToCache(
+          currentUserEmail || undefined,
+          uploadData.createdList,
+          uploadedContacts
+        );
+        setLists(updated.lists);
+        setContacts(updated.contacts);
+        setSelectedListId(uploadData.createdList.id);
+        setCurrentPage(1);
+        setShowImporter(false);
+        setSaveFeedback({
+          message: `Saved ${uploadedContacts.length} contact(s) into "${uploadData.createdList.name}".${
+            uploadData.warning ? ` (${uploadData.warning})` : ''
+          }`,
+          type: 'success',
+        });
+      }
+    } catch (err: any) {
       console.error('Failed to save imported CSV contacts:', err);
+      setSaveFeedback({
+        message: err?.message || 'Network error while saving contacts.',
+        type: 'error',
+      });
     }
   };
 
   const handleAddSingleContactSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!singleEmail.trim()) return;
+    if (!singleEmail.trim() || isSavingSingle) return;
+    setIsSavingSingle(true);
+    setSaveFeedback(null);
 
     try {
-      const targetListId = selectedListId === 'all' ? (lists[0]?.id || undefined) : selectedListId;
+      const targetList =
+        selectedListId === 'all'
+          ? lists[0]
+          : lists.find((l) => l.id === selectedListId) || lists[0];
 
       const res = await fetch('/api/contacts', {
         method: 'POST',
@@ -211,7 +239,8 @@ export default function ContactsPage() {
         body: JSON.stringify({
           action: 'add_contact',
           userEmail: currentUserEmail,
-          listId: targetListId,
+          listId: targetList?.id,
+          listName: targetList?.name,
           email: singleEmail.trim(),
           firstName: singleFirstName.trim() || undefined,
           lastName: singleLastName.trim() || undefined,
@@ -220,9 +249,30 @@ export default function ContactsPage() {
         }),
       });
 
-      if (res.ok) {
-        await fetchContactsData();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSaveFeedback({
+          message: data.error || 'Failed to save contact.',
+          type: 'error',
+        });
+        return;
+      }
+
+      if (data.contact) {
+        const updated = upsertListAndContactsToCache(
+          currentUserEmail || undefined,
+          data.list || null,
+          [data.contact],
+          data.lists
+        );
+        setLists(updated.lists);
+        setContacts(updated.contacts);
+        setCurrentPage(1);
         setShowSingleMailModal(false);
+        setSaveFeedback({
+          message: `Saved ${data.contact.email} to contacts.`,
+          type: 'success',
+        });
 
         // Reset inputs
         setSingleEmail('');
@@ -231,8 +281,14 @@ export default function ContactsPage() {
         setSingleCompany('');
         setSinglePhone('');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to add contact:', err);
+      setSaveFeedback({
+        message: err?.message || 'Failed to save contact.',
+        type: 'error',
+      });
+    } finally {
+      setIsSavingSingle(false);
     }
   };
 
@@ -244,9 +300,18 @@ export default function ContactsPage() {
         method: 'DELETE',
       });
       if (res.ok) {
-        const updated = contacts.filter((c) => c.id !== contactId);
-        setContacts(updated);
-        updateLocalStorageCache(currentUserEmail, lists, updated);
+        const updatedContacts = contacts.filter((c) => c.id !== contactId);
+        const counts = new Map<string, number>();
+        for (const c of updatedContacts) {
+          if (c.list_id) counts.set(c.list_id, (counts.get(c.list_id) || 0) + 1);
+        }
+        const updatedLists = lists.map((l) => ({
+          ...l,
+          total_contacts: counts.get(l.id) ?? 0,
+        }));
+        setContacts(updatedContacts);
+        setLists(updatedLists);
+        saveListsAndContactsToCache(currentUserEmail || undefined, updatedLists, updatedContacts);
       }
     } catch (err) {
       console.error('Failed to delete contact:', err);
@@ -262,7 +327,9 @@ export default function ContactsPage() {
       });
       if (res.ok) {
         if (selectedListId === listId) setSelectedListId('all');
-        await fetchContactsData();
+        const updated = removeListFromCache(currentUserEmail || undefined, listId);
+        setLists(updated.lists);
+        setContacts(updated.contacts);
       }
     } catch (err) {
       console.error('Failed to delete list:', err);
@@ -458,9 +525,10 @@ export default function ContactsPage() {
                     </button>
                     <button
                       type="submit"
-                      className="rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-700"
+                      disabled={isSavingSingle}
+                      className="rounded-xl bg-emerald-600 px-5 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-700 disabled:opacity-60"
                     >
-                      Save Contact
+                      {isSavingSingle ? 'Saving...' : 'Save Contact'}
                     </button>
                   </div>
                 </form>
@@ -517,6 +585,31 @@ export default function ContactsPage() {
           </GlassCard>
 
           {/* Contact Table / Empty State */}
+          {saveFeedback && (
+            <div
+              className={`rounded-2xl border p-3.5 text-xs flex items-center justify-between gap-3 ${
+                saveFeedback.type === 'success'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+              }`}
+            >
+              <span className="font-semibold flex items-center gap-2">
+                {saveFeedback.type === 'success' ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                )}
+                {saveFeedback.message}
+              </span>
+              <button
+                type="button"
+                onClick={() => setSaveFeedback(null)}
+                className="p-1 opacity-70 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           {loadError && (
             <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs flex items-center justify-between gap-3">
               <span className="font-semibold text-rose-500 flex items-center gap-2">

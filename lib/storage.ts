@@ -555,11 +555,24 @@ export const localStore = {
 
     globalStore.contacts = mergeInto(globalStore.contacts, incoming);
 
+    const recomputeListCounts = (listsArr: ContactList[] | undefined, contactsArr: Contact[]) => {
+      if (!Array.isArray(listsArr)) return;
+      const targetIds = new Set(incoming.map((c) => c.list_id || listId));
+      for (const l of listsArr) {
+        if (targetIds.has(l.id)) {
+          l.total_contacts = contactsArr.filter((c) => c.list_id === l.id).length;
+        }
+      }
+    };
+
+    recomputeListCounts(globalStore.lists, globalStore.contacts);
+
     if (userEmail && userEmail.trim()) {
       const key = userEmail.trim().toLowerCase();
       if (!globalStore.userContacts) globalStore.userContacts = {};
       if (!globalStore.userContacts[key]) globalStore.userContacts[key] = [];
       globalStore.userContacts[key] = mergeInto(globalStore.userContacts[key], incoming);
+      recomputeListCounts(globalStore.userLists?.[key], globalStore.userContacts[key]);
     }
 
     saveToDisk(globalStore);

@@ -122,24 +122,32 @@ export default function CampaignReportPage({ params }: { params: Promise<{ id: s
 
   const handleExportCsv = () => {
     if (!campaign) return;
-    const csvContent =
-      'data:text/csv;charset=utf-8,' +
-      ['Email,Status,SentAt,OpenedAt,ClickedAt'].join(',') +
-      '\n' +
-      logs
-        .map(
-          (l) =>
-            `${l.recipient_email},${l.status},${l.sent_at || ''},${l.opened_at || ''},${l.clicked_at || ''}`
-        )
-        .join('\n');
+    const esc = (val: unknown) => {
+      const s = String(val ?? '');
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const csvRows = [
+      ['Email', 'Status', 'SentAt', 'OpenedAt', 'ClickedAt'].join(','),
+      ...logs.map((l) =>
+        [
+          esc(l.recipient_email),
+          esc(l.status),
+          esc(l.sent_at || ''),
+          esc(l.opened_at || ''),
+          esc(l.clicked_at || ''),
+        ].join(',')
+      ),
+    ];
 
-    const encodedUri = encodeURI(csvContent);
+    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `${campaign.name}_report.csv`);
+    link.href = url;
+    link.download = `${campaign.name.replace(/[^a-z0-9_-]+/gi, '_')}_report.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   if (!campaign) {

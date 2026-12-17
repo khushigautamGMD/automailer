@@ -264,17 +264,24 @@ export default function NewCampaignWizard() {
 
   const handleSendTestEmail = async (recipient: string) => {
     const userEmail = await resolveEmail();
+    const cachedSmtp = getCachedSmtpProfile(userEmail);
     const res = await fetch('/api/test-email', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         to: recipient,
         userEmail,
-        senderEmail: replyTo,
+        senderEmail: replyTo || cachedSmtp?.reply_to_email,
         subject,
         bodyHtml,
-        senderName,
-        replyTo,
+        senderName: senderName || cachedSmtp?.sender_name,
+        replyTo: replyTo || cachedSmtp?.reply_to_email,
+        smtpHost: cachedSmtp?.smtp_host,
+        smtpPort: cachedSmtp?.smtp_port,
+        smtpUser: cachedSmtp?.smtp_user,
+        smtpPass: cachedSmtp?.smtp_pass,
+        smtpAccounts: cachedSmtp?.smtp_accounts,
+        resendApiKey: cachedSmtp?.resend_api_key,
       }),
     });
     const data = await res.json();

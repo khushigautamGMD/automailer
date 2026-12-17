@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/Badge';
 import { calculatePercentage } from '@/lib/utils';
 import { Campaign, UserProfile } from '@/types';
 import { supabase } from '@/lib/supabase/client';
+import { mergeServerCampaignsToLocalStorage } from '@/lib/client-cache';
 import {
   Send,
   CheckCircle2,
@@ -71,11 +72,33 @@ export default function DashboardPage() {
         profRes.ok ? profRes.json() : { profile: undefined },
       ]);
 
-      if (Array.isArray(campData.campaigns) && campData.campaigns.length > 0) {
-        setCampaigns(campData.campaigns);
-        try {
-          localStorage.setItem('automailer_campaigns', JSON.stringify(campData.campaigns));
-        } catch {}
+      const serverList: Campaign[] = Array.isArray(campData.campaigns) ? campData.campaigns : [];
+      if (serverList.length > 0) {
+        mergeServerCampaignsToLocalStorage(serverList);
+      }
+
+      // Read merged result so cold-lambda partial responses don't drop client campaigns
+      try {
+        const mergedRaw = localStorage.getItem('automailer_campaigns');
+        const mergedList: Campaign[] = mergedRaw ? JSON.parse(mergedRaw) : [];
+        if (mergedList.length > 0) {
+          setCampaigns(mergedList);
+          if (mergedList.length > serverList.length) {
+            const serverIds = new Set(serverList.map((s) => s.id));
+            const missing = mergedList.filter((m) => m && m.id && !serverIds.has(m.id));
+            if (missing.length > 0) {
+              fetch('/api/campaigns', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'sync_cache', user_email: userEmail, campaigns: missing }),
+              }).catch(() => {});
+            }
+          }
+        } else if (serverList.length > 0) {
+          setCampaigns(serverList);
+        }
+      } catch {
+        if (serverList.length > 0) setCampaigns(serverList);
       }
       if (profData.profile) {
         setProfile(profData.profile);

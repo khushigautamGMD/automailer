@@ -216,11 +216,35 @@ export default function SchedulePage() {
       return;
     }
     try {
-      await fetch(`/api/campaigns/${id}/send`, {
+      const target = allCampaigns.find((c) => c.id === id) || scheduledCampaigns.find((c) => c.id === id);
+      let userEmail = target?.user_email || '';
+      if (!userEmail) {
+        try {
+          const u = localStorage.getItem('automailer_user');
+          if (u) userEmail = JSON.parse(u).email?.trim().toLowerCase() || '';
+        } catch {}
+      }
+      const res = await fetch(`/api/campaigns/${id}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'send_now' }),
+        body: JSON.stringify({
+          action: 'send_now',
+          campaign: target,
+          contacts: getCachedContactsForLists(target?.list_id ? [target.list_id] : [], userEmail),
+          smtp_profile: getCachedSmtpProfile(userEmail),
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || 'Failed to dispatch scheduled campaign');
+        return;
+      }
+      if (data.campaign) {
+        mergeServerCampaignsToLocalStorage([data.campaign]);
+        window.dispatchEvent(
+          new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [data.campaign] } })
+        );
+      }
       loadCampaigns();
     } catch (err) {
       console.error('Send now failed:', err);
@@ -232,11 +256,19 @@ export default function SchedulePage() {
       return;
     }
     try {
-      await fetch(`/api/campaigns/${id}/send`, {
+      const target = allCampaigns.find((c) => c.id === id) || scheduledCampaigns.find((c) => c.id === id);
+      const res = await fetch(`/api/campaigns/${id}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'cancel_schedule' }),
+        body: JSON.stringify({ action: 'cancel_schedule', campaign: target }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (data.campaign) {
+        mergeServerCampaignsToLocalStorage([data.campaign]);
+        window.dispatchEvent(
+          new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [data.campaign] } })
+        );
+      }
       loadCampaigns();
     } catch (err) {
       console.error('Cancel schedule failed:', err);
@@ -271,6 +303,7 @@ export default function SchedulePage() {
     setModalSaving(true);
     try {
       const scheduledIso = new Date(editDate).toISOString();
+      const userEmail = rescheduleTarget.user_email || '';
       const res = await fetch(`/api/campaigns/${rescheduleTarget.id}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -280,6 +313,9 @@ export default function SchedulePage() {
           schedule_type: editType,
           recurrence_pattern: editType === 'recurring' ? editPattern : undefined,
           recurrence_interval_hours: editIntervalHours,
+          campaign: rescheduleTarget,
+          contacts: getCachedContactsForLists(rescheduleTarget.list_id ? [rescheduleTarget.list_id] : [], userEmail),
+          smtp_profile: getCachedSmtpProfile(userEmail),
         }),
       });
 

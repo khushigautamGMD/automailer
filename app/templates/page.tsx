@@ -18,9 +18,43 @@ export default function TemplatesPage() {
   const [bodyHtml, setBodyHtml] = useState('');
   const [name, setName] = useState('');
   const [category, setCategory] = useState('Marketing');
+  const [storageKey, setStorageKey] = useState('automailer_templates');
+
+  const persistTemplates = (next: EmailTemplate[], keyOverride?: string) => {
+    setTemplates(next);
+    if (typeof window === 'undefined') return;
+    try {
+      const str = JSON.stringify(next);
+      localStorage.setItem(keyOverride || storageKey, str);
+      localStorage.setItem('automailer_templates', str);
+    } catch {}
+  };
 
   useEffect(() => {
-    // Initial templates
+    let userEmail = '';
+    if (typeof window !== 'undefined') {
+      try {
+        const u = localStorage.getItem('automailer_user');
+        if (u) userEmail = JSON.parse(u).email?.trim().toLowerCase() || '';
+      } catch {}
+    }
+    const key = userEmail ? `automailer_templates_${userEmail}` : 'automailer_templates';
+    setStorageKey(key);
+
+    if (typeof window !== 'undefined') {
+      try {
+        const cachedRaw = localStorage.getItem(key) || localStorage.getItem('automailer_templates');
+        if (cachedRaw) {
+          const parsed = JSON.parse(cachedRaw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            setTemplates(parsed);
+            return;
+          }
+        }
+      } catch {}
+    }
+
+    // Initial default templates
     const seed: EmailTemplate[] = [
       {
         id: 'tpl-1',
@@ -53,7 +87,7 @@ export default function TemplatesPage() {
 </div>`,
       },
     ];
-    setTemplates(seed);
+    persistTemplates(seed, key);
   }, []);
 
   const handleCreateNew = () => {
@@ -81,16 +115,16 @@ export default function TemplatesPage() {
       name: `${tpl.name} (Copy)`,
       created_at: new Date().toISOString(),
     };
-    setTemplates([dup, ...templates]);
+    persistTemplates([dup, ...templates]);
   };
 
   const handleDelete = (id: string) => {
-    setTemplates(templates.filter((t) => t.id !== id));
+    persistTemplates(templates.filter((t) => t.id !== id));
   };
 
   const handleSave = () => {
     if (activeTemplate) {
-      setTemplates(
+      persistTemplates(
         templates.map((t) =>
           t.id === activeTemplate.id
             ? { ...t, name, subject, category, body_html: bodyHtml }
@@ -107,7 +141,7 @@ export default function TemplatesPage() {
         variables: ['firstname', 'lastname', 'company', 'email'],
         created_at: new Date().toISOString(),
       };
-      setTemplates([created, ...templates]);
+      persistTemplates([created, ...templates]);
     }
     setIsEditing(false);
   };

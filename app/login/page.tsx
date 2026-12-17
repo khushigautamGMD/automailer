@@ -35,7 +35,11 @@ function LoginFormContent() {
 
   const saveUserSession = (userEmail: string) => {
     if (typeof window !== 'undefined') {
-      localStorage.setItem('automailer_user', JSON.stringify({ email: userEmail, isLoggedIn: true, loginTime: Date.now() }));
+      const normalized = userEmail.trim().toLowerCase();
+      localStorage.setItem(
+        'automailer_user',
+        JSON.stringify({ email: normalized, isLoggedIn: true, loginTime: Date.now() })
+      );
     }
   };
 

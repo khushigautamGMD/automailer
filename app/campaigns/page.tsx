@@ -9,6 +9,11 @@ import { Badge } from '@/components/ui/Badge';
 import { formatDate, calculatePercentage } from '@/lib/utils';
 import { Campaign, EmailLog, ScheduleType, RecurrencePattern } from '@/types';
 import { supabase } from '@/lib/supabase/client';
+import {
+  getCachedContactsForLists,
+  getCachedSmtpProfile,
+  mergeServerCampaignsToLocalStorage,
+} from '@/lib/client-cache';
 import { Plus, BarChart2, Play, AlertCircle, RefreshCw, Layers, ChevronDown, ChevronUp, Users, Building2, Trash2, Send, Clock, Calendar, Repeat, Edit3, X } from 'lucide-react';
 
 export default function CampaignsPage() {
@@ -44,6 +49,7 @@ export default function CampaignsPage() {
     if (!rescheduleTarget || !editDate) return;
     setModalSaving(true);
     try {
+      const userEmail = await resolveUserEmail();
       const scheduledIso = new Date(editDate).toISOString();
       const res = await fetch(`/api/campaigns/${rescheduleTarget.id}/send`, {
         method: 'POST',
@@ -54,11 +60,20 @@ export default function CampaignsPage() {
           schedule_type: editType,
           recurrence_pattern: editType === 'recurring' ? editPattern : undefined,
           recurrence_interval_hours: editIntervalHours,
+          campaign: rescheduleTarget,
+          contacts: getCachedContactsForLists(rescheduleTarget.list_id ? [rescheduleTarget.list_id] : [], userEmail),
+          smtp_profile: getCachedSmtpProfile(userEmail),
         }),
       });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || 'Failed to reschedule');
+        throw new Error(data.error || 'Failed to reschedule');
+      }
+      if (data.campaign) {
+        mergeServerCampaignsToLocalStorage([data.campaign]);
+        window.dispatchEvent(
+          new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [data.campaign] } })
+        );
       }
       setRescheduleTarget(null);
       loadCampaigns();
@@ -71,11 +86,29 @@ export default function CampaignsPage() {
 
   const handleSendNow = async (id: string) => {
     try {
-      await fetch(`/api/campaigns/${id}/send`, {
+      const userEmail = await resolveUserEmail();
+      const target = campaigns.find((c) => c.id === id);
+      const res = await fetch(`/api/campaigns/${id}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'send_now' }),
+        body: JSON.stringify({
+          action: 'send_now',
+          campaign: target,
+          contacts: getCachedContactsForLists(target?.list_id ? [target.list_id] : [], userEmail),
+          smtp_profile: getCachedSmtpProfile(userEmail),
+        }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        alert(data.error || 'Failed to send campaign');
+        return;
+      }
+      if (data.campaign) {
+        mergeServerCampaignsToLocalStorage([data.campaign]);
+        window.dispatchEvent(
+          new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [data.campaign] } })
+        );
+      }
       loadCampaigns();
     } catch (err) {
       console.error('Send now failed:', err);
@@ -84,11 +117,20 @@ export default function CampaignsPage() {
 
   const handleCancelSchedule = async (id: string) => {
     try {
-      await fetch(`/api/campaigns/${id}/send`, {
+      const userEmail = await resolveUserEmail();
+      const target = campaigns.find((c) => c.id === id);
+      const res = await fetch(`/api/campaigns/${id}/send`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'cancel_schedule' }),
+        body: JSON.stringify({ action: 'cancel_schedule', campaign: target, smtp_profile: getCachedSmtpProfile(userEmail) }),
       });
+      const data = await res.json().catch(() => ({}));
+      if (data.campaign) {
+        mergeServerCampaignsToLocalStorage([data.campaign]);
+        window.dispatchEvent(
+          new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [data.campaign] } })
+        );
+      }
       loadCampaigns();
     } catch (err) {
       console.error('Cancel schedule failed:', err);

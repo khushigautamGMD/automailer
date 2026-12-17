@@ -1,8 +1,7 @@
 'use client';
 
-import React, { useState, useEffect, use } from 'react';
+import React, { useState, useEffect, use, useRef } from 'react';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Navbar } from '@/components/layout/Navbar';
 import { GlassCard } from '@/components/ui/GlassCard';
@@ -10,7 +9,11 @@ import { ProgressBar } from '@/components/ui/ProgressBar';
 import { Badge } from '@/components/ui/Badge';
 import { calculatePercentage, formatDate } from '@/lib/utils';
 import { Campaign, EmailLog } from '@/types';
-import { getCachedContactsForLists, getCachedSmtpProfile } from '@/lib/client-cache';
+import {
+  getCachedContactsForLists,
+  getCachedSmtpProfile,
+  mergeServerCampaignsToLocalStorage,
+} from '@/lib/client-cache';
 import {
   Play,
   Pause,
@@ -32,82 +35,97 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
   const [isActionLoading, setIsActionLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [serverMissing, setServerMissing] = useState(false);
+  const syncedColdCacheRef = useRef(false);
 
   useEffect(() => {
+    let cachedMatch: Campaign | null = null;
     // 0. Instant localStorage check so progress renders immediately with 0 ms blank screen
     try {
       const stored = localStorage.getItem('automailer_campaigns');
       if (stored) {
         const list: Campaign[] = JSON.parse(stored);
         const match = list.find((c) => c.id === campaignId);
-        if (match) setCampaign(match);
+        if (match) {
+          cachedMatch = match;
+          setCampaign(match);
+        }
       }
     } catch (e) {}
 
-    let userEmail = '';
-    try {
-      const u = localStorage.getItem('automailer_user');
-      if (u) userEmail = JSON.parse(u).email || '';
-    } catch (e) {}
+    let userEmail = cachedMatch?.user_email || '';
+    if (!userEmail) {
+      try {
+        const u = localStorage.getItem('automailer_user');
+        if (u) userEmail = JSON.parse(u).email?.trim().toLowerCase() || '';
+      } catch (e) {}
+    }
 
     const query = userEmail ? `?email=${encodeURIComponent(userEmail)}` : '';
 
-    // 1. Initial direct fetch for instant UI rendering without waiting
-    fetch(`/api/campaigns${query}`)
-      .then((res) => res.json())
-      .then((data) => {
-        const found = (data.campaigns || []).find((c: Campaign) => c.id === campaignId);
-        if (found) {
-          setCampaign(found);
-          try {
-            const stored = localStorage.getItem('automailer_campaigns');
-            const list: Campaign[] = stored ? JSON.parse(stored) : [];
-            const idx = list.findIndex((c) => c.id === found.id);
-            if (idx !== -1) {
-              list[idx] = { ...list[idx], ...found };
-            } else {
-              list.unshift(found);
-            }
-            localStorage.setItem('automailer_campaigns', JSON.stringify(list));
-          } catch (e) {}
+    const applyServerData = (srvCampaign: Campaign | null | undefined, srvLogs?: EmailLog[]) => {
+      if (srvCampaign) {
+        setCampaign(srvCampaign);
+        setServerMissing(false);
+        mergeServerCampaignsToLocalStorage([srvCampaign]);
+      }
+      if (Array.isArray(srvLogs) && srvLogs.length > 0) {
+        setLogs(srvLogs);
+      }
+    };
+
+    const fetchLatestStatus = async () => {
+      try {
+        const res = await fetch(`/api/campaigns/${campaignId}${query}`);
+        if (res.ok) {
+          const data = await res.json();
+          applyServerData(data.campaign, data.logs);
+          return true;
         }
-      })
-      .catch((err) => console.error('Fetch campaign failed:', err));
+      } catch {}
+      return false;
+    };
+
+    // 1. Initial direct fetch for instant UI rendering
+    void fetchLatestStatus();
 
     // 2. Establish Server-Sent Events (SSE) connection for real-time progress updates
     const eventSource = new EventSource(`/api/campaigns/${campaignId}/stream`);
 
-    eventSource.onmessage = (event) => {
+    eventSource.onmessage = async (event) => {
       try {
         const data = JSON.parse(event.data);
         if (data.notFound) {
+          // Cold serverless instance might not have campaign in /tmp yet — sync cache once and check
+          if (cachedMatch && !syncedColdCacheRef.current) {
+            syncedColdCacheRef.current = true;
+            await fetch('/api/campaigns', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'sync_cache',
+                user_email: userEmail || cachedMatch.user_email,
+                campaigns: [cachedMatch],
+              }),
+            }).catch(() => {});
+            const recovered = await fetchLatestStatus();
+            if (recovered) return;
+          }
           setServerMissing(true);
           return;
         }
-        setServerMissing(false);
-        if (data.campaign) {
-          setCampaign(data.campaign);
-          try {
-            const stored = localStorage.getItem('automailer_campaigns');
-            const list: Campaign[] = stored ? JSON.parse(stored) : [];
-            const idx = list.findIndex((c) => c.id === data.campaign.id);
-            if (idx !== -1) {
-              list[idx] = { ...list[idx], ...data.campaign };
-            } else {
-              list.unshift(data.campaign);
-            }
-            localStorage.setItem('automailer_campaigns', JSON.stringify(list));
-          } catch (e) {}
-        }
-        if (data.logs) {
-          setLogs(data.logs);
-        }
+        applyServerData(data.campaign, data.logs);
       } catch (err) {
         console.error('Failed to parse SSE payload:', err);
       }
     };
 
+    // 3. Fallback poll every 3s in case SSE connects to a different serverless instance
+    const fallbackPoll = setInterval(() => {
+      void fetchLatestStatus();
+    }, 3000);
+
     return () => {
+      clearInterval(fallbackPoll);
       eventSource.close();
     };
   }, [campaignId]);
@@ -300,18 +318,18 @@ export default function CampaignProgressPage({ params }: { params: Promise<{ id:
             </div>
           </GlassCard>
 
-          {/* Scheduled Campaign Info Banner */}
-          {(actionError || (serverMissing && campaign.status === 'draft')) && (
+          {/* Dispatch Recovery / Error Banner */}
+          {(actionError || (serverMissing && (campaign.status === 'draft' || campaign.status === 'sending'))) && (
             <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="h-5 w-5 text-rose-500 shrink-0 mt-0.5" />
                 <div>
                   <h4 className="text-sm font-bold text-rose-600 dark:text-rose-400">
-                    {actionError ? 'Campaign Dispatch Error' : 'Campaign Not Yet Started on Server'}
+                    {actionError ? 'Campaign Dispatch Error' : 'Server Worker Disconnected or Pending Start'}
                   </h4>
                   <p className="text-xs text-zinc-600 dark:text-zinc-300 mt-1">
                     {actionError ||
-                      'This campaign is still in Draft status on this serverless instance (check your SMTP settings and Supabase configuration). Click "Send Now" to launch with your saved settings.'}
+                      'This campaign is not actively running on the current serverless worker yet. Click "Send Now" to dispatch immediately with your saved contacts and SMTP settings.'}
                   </p>
                 </div>
               </div>

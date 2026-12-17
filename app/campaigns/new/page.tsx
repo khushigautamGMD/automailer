@@ -390,6 +390,9 @@ export default function NewCampaignWizard() {
           const existing = stored ? JSON.parse(stored) : [];
           const updated = [createdCampaign, ...existing.filter((c: any) => c.id !== campaignId)];
           localStorage.setItem('automailer_campaigns', JSON.stringify(updated));
+          window.dispatchEvent(
+            new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [createdCampaign] } })
+          );
         } catch (e) {}
       }
 

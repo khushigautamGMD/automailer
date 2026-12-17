@@ -33,10 +33,10 @@ export function isSupabaseConfigured(): boolean {
   return true;
 }
 
-// Guard every Supabase HTTP request with a 4-second timeout and 60s DNS/network circuit-breaker
+// Guard every Supabase HTTP request with a 3-second timeout and 5-minute DNS/network circuit-breaker
 const fetchWithTimeout: typeof fetch = async (input, init) => {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000);
+  const timeoutId = setTimeout(() => controller.abort(), 3000);
   if (init?.signal) {
     if (init.signal.aborted) {
       controller.abort();
@@ -58,7 +58,7 @@ const fetchWithTimeout: typeof fetch = async (input, init) => {
       msg.includes('ENOTFOUND') ||
       err?.name === 'AbortError'
     ) {
-      globalForSupabase.__automailerSupabaseDownUntil = Date.now() + 60_000;
+      globalForSupabase.__automailerSupabaseDownUntil = Date.now() + 300_000;
     }
     throw err;
   } finally {

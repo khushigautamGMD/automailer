@@ -6,6 +6,7 @@ import {
   cancelCampaignExecution,
   retryCampaignExecution,
   computeNextRunTime,
+  scheduleExactWakeup,
 } from '@/lib/queue/campaign-runner';
 import { localStore } from '@/lib/storage';
 import { canSendMoreEmails } from '@/lib/plan-limits';
@@ -194,9 +195,12 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
       await syncCampaignToDb(campaign.user_email);
       return NextResponse.json({ message: 'Campaign schedule paused', campaign: localStore.getCampaign(id) });
     } else if (action === 'resume_schedule') {
-      localStore.updateCampaign(id, { status: 'scheduled', schedule_note: undefined });
+      const updated = localStore.updateCampaign(id, { status: 'scheduled', schedule_note: undefined });
       await syncCampaignToDb(campaign.user_email);
-      return NextResponse.json({ message: 'Campaign schedule resumed', campaign: localStore.getCampaign(id) });
+      if (updated) {
+        scheduleExactWakeup(updated.next_run_at || updated.scheduled_at);
+      }
+      return NextResponse.json({ message: 'Campaign schedule resumed', campaign: updated });
     } else if (action === 'reschedule') {
       const {
         scheduled_at,
@@ -219,6 +223,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         schedule_note: undefined,
       });
       await syncCampaignToDb(campaign.user_email);
+      scheduleExactWakeup(scheduled_at);
 
       return NextResponse.json({ message: 'Campaign rescheduled successfully', campaign: localStore.getCampaign(id) });
     } else if (action === 'pause') {

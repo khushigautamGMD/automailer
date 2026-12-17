@@ -78,9 +78,12 @@ async function handleScheduledSweep(req: Request, body?: any) {
     }
 
     const loopPromises: Promise<void>[] = [];
-    const sweepResult = await sweepScheduledCampaigns((p) => {
-      loopPromises.push(p);
-    });
+    const sweepResult = await sweepScheduledCampaigns(
+      (p) => {
+        loopPromises.push(p);
+      },
+      { skipGlobalDbSync: Boolean(email) }
+    );
 
     if (loopPromises.length > 0) {
       try {

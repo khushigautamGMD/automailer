@@ -1,7 +1,7 @@
 import { NextResponse, after } from 'next/server';
 import { localStore } from '@/lib/storage';
 import { isSupabaseConfigured } from '@/lib/supabase/client';
-import { startCampaignExecution } from '@/lib/queue/campaign-runner';
+import { startCampaignExecution, scheduleExactWakeup } from '@/lib/queue/campaign-runner';
 import { Campaign, Contact } from '@/types';
 
 export const dynamic = 'force-dynamic';
@@ -261,6 +261,10 @@ export async function POST(req: Request) {
         campaign: localStore.getCampaign(newCampaign.id) || newCampaign,
         logs: localStore.getLogs(newCampaign.id),
       });
+    }
+
+    if (isScheduled && scheduled_at) {
+      scheduleExactWakeup(scheduled_at);
     }
 
     return NextResponse.json({ campaign: newCampaign });

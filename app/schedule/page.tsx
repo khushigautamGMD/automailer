@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Navbar } from '@/components/layout/Navbar';
@@ -41,6 +41,7 @@ export default function SchedulePage() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [nowEpoch, setNowEpoch] = useState<number>(Date.now());
   const [lastSweepInfo, setLastSweepInfo] = useState<{ timestamp?: string; expiredPausedCount?: number } | null>(null);
+  const dueDispatchedRef = useRef<Record<string, boolean>>({});
 
   // Reschedule Modal State
   const [rescheduleTarget, setRescheduleTarget] = useState<Campaign | null>(null);
@@ -58,6 +59,25 @@ export default function SchedulePage() {
     }, 1000);
     return () => clearInterval(clockInterval);
   }, []);
+
+  // Trigger an immediate sweep & refresh the instant any campaign countdown reaches zero
+  useEffect(() => {
+    let newlyDue = false;
+    for (const c of scheduledCampaigns) {
+      const target = c.next_run_at || c.scheduled_at;
+      if (!target) continue;
+      const targetMs = new Date(target).getTime();
+      if (isNaN(targetMs)) continue;
+      const key = `${c.id}:${target}`;
+      if (targetMs <= nowEpoch && !dueDispatchedRef.current[key]) {
+        dueDispatchedRef.current[key] = true;
+        newlyDue = true;
+      }
+    }
+    if (newlyDue && !isRefreshing) {
+      void loadCampaigns();
+    }
+  }, [nowEpoch, scheduledCampaigns]);
 
   const loadCampaigns = async () => {
     setIsRefreshing(true);
@@ -268,6 +288,14 @@ export default function SchedulePage() {
         throw new Error(errData.error || 'Failed to reschedule');
       }
 
+      const resData = await res.json().catch(() => null);
+      if (resData?.campaign) {
+        mergeServerCampaignsToLocalStorage([resData.campaign]);
+        window.dispatchEvent(
+          new CustomEvent('automailer:campaigns_updated', { detail: { campaigns: [resData.campaign] } })
+        );
+      }
+
       setRescheduleTarget(null);
       loadCampaigns();
     } catch (err: any) {
@@ -444,7 +472,7 @@ export default function SchedulePage() {
                   Guaranteed Delivery Engine Active
                 </h4>
                 <p className="text-[11px] text-zinc-600 dark:text-zinc-300 mt-0.5">
-                  Scheduled campaigns sweep every 15 seconds while the app is open (plus cron endpoint <code>/api/cron/scheduled</code>). Overdue campaigns older than 12 hours (or from closed past dates) are safely auto-paused instead of firing late.
+                  Scheduled campaigns dispatch on the exact scheduled second via background wakeup &amp; 5s active sweeps while any tab is open (plus cron endpoint <code>/api/cron/scheduled</code>). Overdue campaigns older than 12 hours (or from closed past dates) are safely auto-paused instead of firing late.
                   {lastSweepInfo?.timestamp && (
                     <span className="ml-1 font-mono text-emerald-700 dark:text-emerald-300">
                       Last sweep: {new Date(lastSweepInfo.timestamp).toLocaleTimeString()}

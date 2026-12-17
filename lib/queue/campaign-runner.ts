@@ -16,6 +16,8 @@ const STALE_SENDING_MS = 2 * 60 * 60 * 1000;
 const globalForRunner = globalThis as unknown as {
   __automailerActiveRunners?: Record<string, boolean>;
   __automailerSchedulerTimer?: NodeJS.Timeout | null;
+  __automailerExactWakeupTimer?: NodeJS.Timeout | null;
+  __automailerExactWakeupAt?: number | null;
   __automailerSweepPromise?: Promise<SweepResult> | null;
 };
 
@@ -286,8 +288,13 @@ export interface SweepResult {
  * - Advances overdue recurring schedules to their next future occurrence without firing missed cycles.
  * - Triggers due scheduled campaigns within the active window.
  */
+export interface SweepOptions {
+  skipGlobalDbSync?: boolean;
+}
+
 export async function sweepScheduledCampaigns(
-  onLoopPromise?: (p: Promise<void>) => void
+  onLoopPromise?: (p: Promise<void>) => void,
+  options?: SweepOptions
 ): Promise<SweepResult> {
   let priorResult: SweepResult | null = null;
   if (globalForRunner.__automailerSweepPromise) {
@@ -296,7 +303,7 @@ export async function sweepScheduledCampaigns(
     } catch {}
   }
 
-  const runPromise = runSweepInternal(onLoopPromise);
+  const runPromise = runSweepInternal(onLoopPromise, options);
   globalForRunner.__automailerSweepPromise = runPromise;
   try {
     const currentResult = await runPromise;
@@ -316,7 +323,8 @@ export async function sweepScheduledCampaigns(
 }
 
 async function runSweepInternal(
-  onLoopPromise?: (p: Promise<void>) => void
+  onLoopPromise?: (p: Promise<void>) => void,
+  options?: SweepOptions
 ): Promise<SweepResult> {
   const result: SweepResult = {
     triggeredIds: [],
@@ -325,7 +333,7 @@ async function runSweepInternal(
   };
 
   try {
-    if (isSupabaseConfigured()) {
+    if (!options?.skipGlobalDbSync && isSupabaseConfigured()) {
       try {
         const { getAllScheduledCampaignsFromDb } = await import('@/lib/supabase/db');
         await withTimeout(getAllScheduledCampaignsFromDb(), 5000, []);
@@ -368,12 +376,20 @@ async function runSweepInternal(
     // 2. Evaluate all 'scheduled' campaigns
     const allScheduled = localStore.getAllScheduledCampaigns();
 
+    // Tolerance of 1500ms absorbs minor client/server clock skew and timer jitter
+    let soonestFutureMs: number | null = null;
     for (const campaign of allScheduled) {
       const scheduledTarget = campaign.next_run_at || campaign.scheduled_at;
       if (!scheduledTarget) continue;
 
       const scheduledTime = new Date(scheduledTarget).getTime();
-      if (isNaN(scheduledTime) || scheduledTime > now) {
+      if (isNaN(scheduledTime)) {
+        continue;
+      }
+      if (scheduledTime > now + 1500) {
+        if (soonestFutureMs === null || scheduledTime < soonestFutureMs) {
+          soonestFutureMs = scheduledTime;
+        }
         continue;
       }
 
@@ -496,6 +512,10 @@ async function runSweepInternal(
         await persistCampaignToDb(reverted);
       }
     }
+
+    if (soonestFutureMs !== null) {
+      scheduleExactWakeup(new Date(soonestFutureMs).toISOString());
+    }
   } catch (err) {
     console.error('[Scheduler] Error checking scheduled campaigns:', err);
   }
@@ -508,14 +528,79 @@ export async function checkAndExecuteScheduledCampaigns(): Promise<string[]> {
   return triggeredIds;
 }
 
+/**
+ * Arms a precise one-shot Node.js timer for the earliest upcoming scheduled campaign
+ * so background/local processes dispatch right on time rather than waiting for the next polling interval.
+ */
+export function scheduleExactWakeup(scheduledAt?: string) {
+  const now = Date.now();
+  let earliestMs: number | null = null;
+
+  if (scheduledAt) {
+    const t = new Date(scheduledAt).getTime();
+    if (!isNaN(t) && t > now - 1500) {
+      earliestMs = t;
+    }
+  }
+
+  try {
+    const scheduled = localStore.getAllScheduledCampaigns();
+    for (const c of scheduled) {
+      const target = c.next_run_at || c.scheduled_at;
+      if (!target) continue;
+      const t = new Date(target).getTime();
+      if (!isNaN(t) && t > now - 1500) {
+        if (earliestMs === null || t < earliestMs) {
+          earliestMs = t;
+        }
+      }
+    }
+  } catch {
+    // Ignore store read errors
+  }
+
+  if (earliestMs === null) return;
+
+  const delayMs = Math.max(50, earliestMs - now + 100);
+  // Node setTimeout max delay is 2^31 - 1 (~24.8 days)
+  if (delayMs > 2_147_483_647) return;
+
+  if (
+    globalForRunner.__automailerExactWakeupTimer &&
+    globalForRunner.__automailerExactWakeupAt &&
+    globalForRunner.__automailerExactWakeupAt <= earliestMs
+  ) {
+    return;
+  }
+
+  if (globalForRunner.__automailerExactWakeupTimer) {
+    clearTimeout(globalForRunner.__automailerExactWakeupTimer);
+    globalForRunner.__automailerExactWakeupTimer = null;
+    globalForRunner.__automailerExactWakeupAt = null;
+  }
+
+  const timer = setTimeout(() => {
+    globalForRunner.__automailerExactWakeupTimer = null;
+    globalForRunner.__automailerExactWakeupAt = null;
+    sweepScheduledCampaigns().catch(() => {});
+  }, delayMs);
+
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  globalForRunner.__automailerExactWakeupTimer = timer;
+  globalForRunner.__automailerExactWakeupAt = earliestMs;
+}
+
 export function initBackgroundScheduler() {
   if (globalForRunner.__automailerSchedulerTimer) return;
-  // Run initial sweep
+  // Run initial sweep and arm exact wakeup for upcoming campaigns
   sweepScheduledCampaigns().catch(() => {});
-  // Sweep every 15 seconds for precise delivery timing
+  scheduleExactWakeup();
+  // Sweep every 5 seconds for precise delivery timing
   const timer = setInterval(() => {
     sweepScheduledCampaigns().catch(() => {});
-  }, 15000);
+  }, 5000);
   if (typeof timer.unref === 'function') {
     timer.unref();
   }
@@ -757,8 +842,10 @@ async function executeQueueLoop(campaignId: string) {
         lastDbPersistTime = Date.now();
       }
 
-      // Delay for Rate Limiting Pace
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      // Delay for Rate Limiting Pace (skip trailing sleep after the final recipient)
+      if (i < pendingContacts.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
 
     // Auto-retry pass for failed recipients
